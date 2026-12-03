@@ -61,7 +61,8 @@ class OrangebeardClient:
 
         Args:
             endpoint (str): The Orangebeard API endpoint.
-            access_token (UUID): The access token for authentication.
+            access_token (str | UUID): A personal access token with the listener scope (obp_...), or a listener token
+                (UUID, deprecated).
             project_name (str): The name of the Orangebeard project.
             orangebeard_config (OrangebeardParameters): Alternative way to provide the above (and more).
             log_batch_size (int): Number of logs sent by log_batch() in one request.
@@ -71,7 +72,7 @@ class OrangebeardClient:
     def __init__(
             self,
             endpoint: str = None,
-            access_token: UUID = None,
+            access_token: str | UUID = None,
             project_name: str = None,
             orangebeard_config: OrangebeardParameters = None,
             log_batch_size: int = 50,
