@@ -11,7 +11,7 @@ from aiohttp import web
 class FakeOrangebeardServer:
     def __init__(self, delay: float = 0.0):
         self.delay = delay
-        self.requests = []  # dicts: method, path, body, content_type, time
+        self.requests = []  # dicts: method, path, body, content_type, authorization, time
         self._runner = None
         self._loop = None
         self._thread = None
@@ -31,6 +31,7 @@ class FakeOrangebeardServer:
             'path': request.path,
             'body': body,
             'content_type': ctype,
+            'authorization': request.headers.get('Authorization'),
             'time': time.monotonic(),
         })
         if self.delay:
