@@ -7,6 +7,7 @@ from datetime import datetime
 from orangebeard.OrangebeardClient import OrangebeardClient
 from orangebeard.config import AutoConfig
 from orangebeard.entity.FinishTestRun import FinishTestRun
+from orangebeard.entity.FinishTestRunResult import FinishTestRunStatus
 from orangebeard.entity.StartTestRun import StartTestRun
 from pytz import reference
 
@@ -51,7 +52,9 @@ def main():
 
     else:
         if args.cmd == "finish" and args.testRunUuid is not None:
-            client.finish_test_run(args.testRunUuid, FinishTestRun(datetime.now(tz)), True)
+            result = client.finish_test_run(args.testRunUuid, FinishTestRun(datetime.now(tz)), True)
+            if result.status != FinishTestRunStatus.UNKNOWN:
+                print(f'Orangebeard test run status: {result.status.value}' + (f' - {result.url}' if result.url else ''))
             print('Orangebeard report Finished!')
             sys.exit(0)
 

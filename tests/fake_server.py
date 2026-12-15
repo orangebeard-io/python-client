@@ -11,6 +11,8 @@ from aiohttp import web
 class FakeOrangebeardServer:
     def __init__(self, delay: float = 0.0):
         self.delay = delay
+        self.finish_response = None  # (status, body, content_type) to answer a finish call with
+        self.start_status = None  # an error status to answer a test run start with
         self.requests = []  # dicts: method, path, body, content_type, authorization, time
         self._runner = None
         self._loop = None
@@ -41,6 +43,11 @@ class FakeOrangebeardServer:
         await self._record(request)
         path = request.path
         body = self.requests[-1]['body']
+        if path.endswith('/test-run/start') and self.start_status:
+            return web.Response(status=self.start_status)
+        if '/test-run/finish/' in path and self.finish_response is not None:
+            status, text, content_type = self.finish_response
+            return web.Response(status=status, text=text, content_type=content_type)
         if path.endswith('/test-run/start') or path.endswith('/test/start') or path.endswith('/step/start') \
                 or path.endswith('/log'):
             return web.json_response(str(uuid.uuid4()))
