@@ -14,6 +14,29 @@
   </h4>
 </div>
 
+## Finish result and run info
+
+`finish_test_run` returns what Orangebeard knows about the run (`test_run_uuid`, `test_run_id`, `status`, `url`).
+
+| status | meaning |
+|---|---|
+| `ACCEPTED` | the run is known and will be finished (not "finished" yet) |
+| `QUEUED` | the start is still being processed; unconfirmed |
+| `ALREADY_FINISHED` | the run was finished earlier (remembered for 24h) |
+| `NOT_FOUND` | Orangebeard does not know this run; nothing was recorded |
+| `NOT_STARTED` | client side: the run could not be started, so there was nothing to finish |
+| `UNKNOWN` | no usable answer (older server, unreadable body, unknown status, finish skipped) |
+
+The client prints `Orangebeard: test run <id> recorded: <url>`, or a warning for `NOT_FOUND`. Reporting never raises.
+
+When the environment variable `ORANGEBEARD_RUN_INFO_FILE` is set, one JSON line per run is appended to that file, for a later pipeline step:
+
+```json
+{"testRunUUID":"…","testRunId":1234,"status":"ACCEPTED","url":"https://app.orangebeard.io/tenant/p/project/test-results/1234","project":"project","endpoint":"https://app.orangebeard.io/tenant"}
+```
+
+A run that could not be started gets `"testRunUUID":null,"status":"NOT_STARTED"` and a `reason`.
+
 ## Installation
 
 ### Install the pip package

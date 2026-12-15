@@ -11,13 +11,15 @@ import aiohttp
 
 from uuid import UUID
 
-from aiohttp import ContentTypeError, ClientError
+from aiohttp import ContentTypeError, ClientError, ClientResponseError
 
 from orangebeard.config import AutoConfig
 from orangebeard.entity.Attachment import Attachment
 from orangebeard.entity.FinishStep import FinishStep
 from orangebeard.entity.FinishTest import FinishTest
+from orangebeard.RunInfoFile import append_run_info
 from orangebeard.entity.FinishTestRun import FinishTestRun
+from orangebeard.entity.FinishTestRunResult import FinishTestRunResult, FinishTestRunStatus
 from orangebeard.entity.Log import Log
 from orangebeard.entity.OrangebeardParameters import OrangebeardParameters
 from orangebeard.entity.Serializable import Serializable
@@ -98,6 +100,8 @@ class OrangebeardClient:
         self.__access_token = access_token
         self.__project_name = project_name
         self.__connection_with_orangebeard_is_valid: bool = True
+        self.__last_failure_reason = None  # HTTP status or error class of the last failed request; never the token
+        self.__start_failure_reason = None
         self.__client = None
 
         self.__uuid_mapping = {}
@@ -201,9 +205,15 @@ class OrangebeardClient:
         self.__call_events[test_run_uuid] = start_test_run_event
         self.__run_blocking(self.__exec_start_announced_test_run(test_run_uuid), start_test_run_event)
 
-    def finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun, direct=False) -> None:
+    def finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun,
+                        direct=False) -> FinishTestRunResult:
         """
         Wait for all events to finish and then finish the test run.
+
+        Returns what Orangebeard answered: whether the run is known, its id and a link. The outcome is printed and,
+        when ORANGEBEARD_RUN_INFO_FILE is set, a line is appended to that file. Never raises because of the answer.
+        The status is UNKNOWN (and no line is written) when the finish was skipped or failed, and NOT_STARTED when
+        the run could not be started.
 
         Args:
             test_run_uuid (UUID): The UUID of the test run to be finished.
@@ -211,7 +221,9 @@ class OrangebeardClient:
             test run.
             direct (Bool): indication that a standalone finish call is required. True for CLI
         """
-        self.__run_blocking(self.__exec_finish_test_run(test_run_uuid, finish_test_run, direct))
+        result = self.__run_blocking(self.__exec_finish_test_run(test_run_uuid, finish_test_run, direct))
+        return result if result is not None else FinishTestRunResult(test_run_uuid, None, FinishTestRunStatus.UNKNOWN,
+                                                                     None)
 
     def start_suite(self, start_suite: StartSuite) -> list[UUID]:
         """
@@ -403,9 +415,11 @@ class OrangebeardClient:
                             return None
                         try:
                             return await response.json()
-                        except ContentTypeError:
+                        except (ContentTypeError, ValueError):  # no body, or not JSON (e.g. an older server)
                             return None
-                except ClientError:
+                except ClientError as error:
+                    self.__last_failure_reason = f'HTTP {error.status}' if isinstance(error, ClientResponseError) \
+                        else type(error).__name__
                     await asyncio.sleep(2 ** (attempt + 1))
             else:
                 break
@@ -420,6 +434,8 @@ class OrangebeardClient:
             start_test_run
         )
         actual_uuid = response if response else None
+        if actual_uuid is None:
+            self.__start_failure_reason = self.__last_failure_reason or 'The run was not started'
         self.__uuid_mapping[temp_uuid] = actual_uuid
         self.__call_events[temp_uuid].set()
 
@@ -434,7 +450,8 @@ class OrangebeardClient:
         self.__uuid_mapping[test_run_uuid] = test_run_uuid
         self.__call_events[test_run_uuid].set()
 
-    async def __exec_finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun, direct=False) -> None:
+    async def __exec_finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun,
+                                     direct=False) -> FinishTestRunResult | None:
         print(f'Waiting for {len(self.__call_events.values()) + 1} Orangebeard events to finish...')
 
         for event in list(self.__call_events.values()):
@@ -446,18 +463,47 @@ class OrangebeardClient:
         else:
             real_test_run_uuid = await self.__get_real_uuid(test_run_uuid)
 
+        result = None
         if self.__external_run_lifecycle is False:
-            await self.__make_api_request(
-                'PUT',
-                f'listener/v3/{self.__project_name}/test-run/finish/{real_test_run_uuid}',
-                finish_test_run
-            )
-            print(f'Done. Orangebeard Report: {self.__endpoint}p/{self.__project_name}/test-results')
+            if real_test_run_uuid is None:
+                result = self.__record_run_not_started()
+            else:
+                response = await self.__make_api_request(
+                    'PUT',
+                    f'listener/v3/{self.__project_name}/test-run/finish/{real_test_run_uuid}',
+                    finish_test_run
+                )
+                result = self.__finish_result(real_test_run_uuid, response)
+                print(f'Done. Orangebeard Report: {self.__endpoint}p/{self.__project_name}/test-results')
         else:
             print('Done. Remember to finish run using CLI!')
 
         await self.__ensure_client()
         await self.__client.close()
+        return result
+
+    def __finish_result(self, test_run_uuid, response) -> FinishTestRunResult:
+        result = FinishTestRunResult.from_response(test_run_uuid, response, self.__endpoint, self.__project_name)
+        if not self.__connection_with_orangebeard_is_valid:
+            # the finish failed: nothing to report, and no line for it
+            return FinishTestRunResult(test_run_uuid, None, FinishTestRunStatus.UNKNOWN, None)
+        if result.recorded:
+            if result.url is not None:
+                print(f'Orangebeard: test run {result.test_run_id} recorded: {result.url}')
+            else:
+                print(f'Orangebeard: test run {result.test_run_uuid} recorded ({result.status.value})')
+        elif result.status == FinishTestRunStatus.NOT_FOUND:
+            print(f'Orangebeard: WARNING test run {result.test_run_uuid} is not known by Orangebeard; '
+                  f'its results were not recorded')
+        append_run_info(result, self.__project_name, self.__endpoint.rstrip('/'))
+        return result
+
+    def __record_run_not_started(self) -> FinishTestRunResult:
+        reason = self.__start_failure_reason or 'The run was not started'
+        result = FinishTestRunResult(None, None, FinishTestRunStatus.NOT_STARTED, None)
+        print(f'Orangebeard: WARNING the test run was not started, so it is not recorded ({reason})')
+        append_run_info(result, self.__project_name, self.__endpoint.rstrip('/'), reason)
+        return result
 
     async def __exec_start_suite(self, start_suite: StartSuite, suite_temp_ids: list[UUID],
                                  parent_event: Event) -> None:
