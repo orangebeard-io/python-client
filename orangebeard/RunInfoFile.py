@@ -9,7 +9,7 @@ def append_run_info(result, project: str, endpoint: str, reason: str = None) -> 
     Appends one JSON line per run to the file named by ORANGEBEARD_RUN_INFO_FILE, so a later pipeline step can find
     the run(s) of this job. Nothing is written when the variable is not set. Failures are printed, never raised.
 
-    gstack-shortcut(dec-9c685cbf): keys synced by review only, upgrade when CI integrations parse the line
+    The keys are kept identical across the Orangebeard clients by hand. Add a schema version when anything starts parsing the line.
 
     reason: only for NOT_STARTED: the HTTP status or error class. Never the token.
     """
