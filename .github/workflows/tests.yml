@@ -1,8 +1,7 @@
 name: Tests
 on:
   pull_request:
-  push:
-    branches: [main]
+  workflow_call: # release.yml runs these tests before it publishes
 
 permissions:
   contents: read
@@ -35,6 +34,7 @@ jobs:
           ORANGEBEARD_RUN_INFO_FILE: ${{ runner.temp }}/run-info-${{ matrix.python-version }}.jsonl
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true # only for the summary, so it never blocks a release
         with:
           name: run-info-${{ matrix.python-version }}
           path: ${{ runner.temp }}/run-info-${{ matrix.python-version }}.jsonl
@@ -44,6 +44,7 @@ jobs:
   summary:
     needs: test
     if: always()
+    continue-on-error: true # a problem with the summary never blocks a release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
