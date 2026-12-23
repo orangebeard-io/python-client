@@ -11,6 +11,7 @@ from aiohttp import web
 class FakeOrangebeardServer:
     def __init__(self, delay: float = 0.0):
         self.delay = delay
+        self.delays = []  # delays for the next requests, in order; after that `delay` applies
         self.finish_response = None  # (status, body, content_type) to answer a finish call with
         self.state_responses = []  # (status, body, content_type) to answer run state calls with, in order
         self.start_status = None  # an error status to answer a test run start with
@@ -37,8 +38,9 @@ class FakeOrangebeardServer:
             'authorization': request.headers.get('Authorization'),
             'time': time.monotonic(),
         })
-        if self.delay:
-            await asyncio.sleep(self.delay)
+        delay = self.delays.pop(0) if self.delays else self.delay
+        if delay:
+            await asyncio.sleep(delay)
 
     async def _handle(self, request: web.Request):
         await self._record(request)
@@ -72,7 +74,7 @@ class FakeOrangebeardServer:
             asyncio.set_event_loop(self._loop)
             app = web.Application(client_max_size=50 * 1024 ** 2)
             app.router.add_route('*', '/{tail:.*}', self._handle)
-            self._runner = web.AppRunner(app)
+            self._runner = web.AppRunner(app, shutdown_timeout=0.1)  # calls that are never answered must not hold up the end
             self._loop.run_until_complete(self._runner.setup())
             site = web.TCPSite(self._runner, '127.0.0.1', 0)
             self._loop.run_until_complete(site.start())
