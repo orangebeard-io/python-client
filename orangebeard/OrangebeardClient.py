@@ -2,6 +2,7 @@ import asyncio
 import atexit
 import json
 import threading
+import time
 import uuid
 import weakref
 from asyncio.locks import Event
@@ -12,7 +13,8 @@ import aiohttp
 from urllib.parse import quote
 from uuid import UUID
 
-from aiohttp import ContentTypeError, ClientError, ClientResponseError
+from aiohttp import ClientError, ClientResponseError, ClientTimeout, ConnectionTimeoutError, ContentTypeError, \
+    ServerTimeoutError
 
 from orangebeard.config import AutoConfig
 from orangebeard.entity.Attachment import Attachment
@@ -77,6 +79,16 @@ class OrangebeardClient:
     _STATE_TIMEOUT = 10
     _STATE_RETRY_DELAY = 1
 
+    # Seconds. An Orangebeard that does not answer must not keep the tests waiting.
+    _CONNECT_TIMEOUT = 10
+    _READ_TIMEOUT = 30
+    _ATTACHMENT_TIMEOUT = 120  # sending the file counts
+    _RETRY_DELAY = 2  # before the first retry; doubles for every following one
+    # Reporting stops when this many requests in a row are not answered, and that lasts twice the read timeout. A short
+    # outage only costs the results of that moment.
+    _MAX_TIMEOUTS = 4
+    _MAX_CONCURRENT_REQUESTS = 100
+
     def __init__(
             self,
             endpoint: str = None,
@@ -109,6 +121,9 @@ class OrangebeardClient:
         self.__last_failure_reason = None  # HTTP status or error class of the last failed request; never the token
         self.__start_failure_reason = None
         self.__client = None
+        self.__timeouts_in_a_row = 0
+        self.__first_timeout = 0.0
+        self.__request_slots = asyncio.Semaphore(self._MAX_CONCURRENT_REQUESTS)
 
         self.__uuid_mapping = {}
         self.__call_events = {}
@@ -431,35 +446,69 @@ class OrangebeardClient:
                 raise_for_status=True
             )
 
-    async def __make_api_request(self, method: str, uri: str, data: Serializable = None, retry_count: int = 4):
+    async def __make_api_request(self, method: str, uri: str, data: Serializable = None, retry_count: int = 4,
+                                 stop_on_timeout: bool = False):
+        async def read(response):
+            try:
+                return await response.json()
+            except (ContentTypeError, ValueError):  # no body, or not JSON (e.g. an older server)
+                return None
+
+        return await self.__send(method, uri, read, retry_count, self._READ_TIMEOUT, stop_on_timeout,
+                                 data=data.to_json() if data is not None else None)
+
+    async def __send(self, method: str, uri: str, read, retry_count: int, read_timeout: float,
+                     stop_on_timeout: bool = False, **request_arguments):
+        """
+        Send a request and return what `read` makes of the response, or None when it failed. Reporting stops when all
+        attempts fail, or when several requests in a row are not answered.
+        """
         await self.__ensure_client()
+        timeout = ClientTimeout(total=None, sock_connect=self._CONNECT_TIMEOUT, sock_read=read_timeout)
         for attempt in range(retry_count):
-            if self.__connection_with_orangebeard_is_valid:
+            if attempt > 0:
+                await asyncio.sleep(self._RETRY_DELAY * 2 ** (attempt - 1))
+            # Wait for a slot here and not in the connection pool, to see whether reporting stopped in the meantime
+            async with self.__request_slots:
+                if not self.__connection_with_orangebeard_is_valid:
+                    return None
                 try:
-                    async with (self.__client.request(method, uri, data=data.to_json() if data is not None else None)
-                                as response):
-                        if response.status == 400:
-                            print(f"Bad request (400): {uri}")
-                            return None
-                        try:
-                            return await response.json()
-                        except (ContentTypeError, ValueError):  # no body, or not JSON (e.g. an older server)
-                            return None
+                    async with self.__client.request(method, uri, timeout=timeout, **request_arguments) as response:
+                        result = await read(response)
+                    self.__timeouts_in_a_row = 0
+                    return result
                 except ClientError as error:
                     self.__last_failure_reason = f'HTTP {error.status}' if isinstance(error, ClientResponseError) \
                         else type(error).__name__
-                    await asyncio.sleep(2 ** (attempt + 1))
-            else:
-                break
-        else:
+                    if isinstance(error, ServerTimeoutError) and not isinstance(error, ConnectionTimeoutError):
+                        if stop_on_timeout or self.__orangebeard_is_gone():
+                            self.__stop_reporting('Orangebeard does not answer')
+                            return None
+                        if method == 'POST':  # may have been processed: sending it again could report it twice
+                            print(f'Orangebeard did not answer in time: {uri}')
+                            return None
+        self.__stop_reporting(f'Failed to communicate with Orangebeard after {retry_count} attempts')
+        return None
+
+    def __orangebeard_is_gone(self) -> bool:
+        """Count a request that was not answered."""
+        if self.__timeouts_in_a_row == 0:
+            self.__first_timeout = time.monotonic()
+        self.__timeouts_in_a_row += 1
+        return self.__timeouts_in_a_row >= self._MAX_TIMEOUTS \
+            and time.monotonic() - self.__first_timeout >= 2 * self._READ_TIMEOUT
+
+    def __stop_reporting(self, reason: str) -> None:
+        if self.__connection_with_orangebeard_is_valid:
             self.__connection_with_orangebeard_is_valid = False
-            print(f'Failed to communicate with Orangebeard after {retry_count} attempts')
+            print(f'{reason}. Reporting is stopped.')
 
     async def __exec_start_test_run(self, start_test_run: StartTestRun, temp_uuid: UUID, direct=False) -> None:
         response = await self.__make_api_request(
             'POST',
             f'listener/v3/{self.__project_name}/test-run/start',
-            start_test_run
+            start_test_run,
+            stop_on_timeout=True  # nothing can be reported without a run
         )
         actual_uuid = response if response else None
         if actual_uuid is None:
@@ -710,30 +759,9 @@ class OrangebeardClient:
             }
 
             uri = f'listener/v3/{self.__project_name}/attachment'
-            retry_count = 4
-            await self.__ensure_client()
-            for attempt in range(retry_count):
-                if self.__connection_with_orangebeard_is_valid:
-                    try:
-                        async with self.__client.request('POST', uri, data=multipart_message,
-                                                         headers=headers) as response:
-                            try:
-                                if 200 <= response.status < 300:
-                                    response_text = await response.text()
-                                    actual_uuid = response_text if response_text else None
-                                    self.__uuid_mapping[temp_uuid] = actual_uuid
-                                    self.__call_events[temp_uuid].set()
-                                    return response_text
-                            except ContentTypeError:
-                                return None
-                    except ClientError:
-                        await asyncio.sleep(2 ** (attempt + 1))
-                else:
-                    break
-
-            else:
-                self.__connection_with_orangebeard_is_valid = False
-                raise ConnectionError(f'Failed to communicate with Orangebeard after {retry_count} attempts')
+            response_text = await self.__send('POST', uri, lambda response: response.text(), 4,
+                                              self._ATTACHMENT_TIMEOUT, data=multipart_message, headers=headers)
+            self.__uuid_mapping[temp_uuid] = response_text if response_text else None
 
     async def __get_real_uuid(self, temp_uuid: UUID) -> UUID | None:
         for _ in range(3):  # Retry up to 3 times, avoid None value on sporadic race condition between event set and value write
