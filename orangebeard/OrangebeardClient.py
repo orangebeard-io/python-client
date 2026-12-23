@@ -225,7 +225,13 @@ class OrangebeardClient:
         """
         if not self.__connection_with_orangebeard_is_valid or not self.__loop_thread.is_alive():
             return None
-        return self.__run_blocking(self.__exec_get_test_run_state(test_run_uuid))
+        lookup = self.__submit(self.__exec_get_test_run_state(test_run_uuid))
+        try:
+            # The deadline inside the lookup is not enough: close() in another thread stops the loop, and with it the lookup.
+            return lookup.result(self._STATE_TIMEOUT)
+        except Exception:
+            lookup.cancel()
+            return None
 
     def finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun,
                         direct=False) -> FinishTestRunResult:

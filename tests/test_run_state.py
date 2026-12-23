@@ -1,3 +1,4 @@
+import threading
 import time
 from datetime import datetime
 
@@ -74,6 +75,21 @@ def test_an_unreachable_server_is_given_up_at_the_deadline(monkeypatch):
         assert time.monotonic() - started < 1.5
     finally:
         client.close()
+
+
+def test_closing_the_client_during_a_lookup_does_not_block_the_caller(make_client, server, monkeypatch):
+    monkeypatch.setattr(OrangebeardClient, '_STATE_TIMEOUT', 1)
+    server.delay = 3
+    client = make_client()
+    answers = []
+    lookup = threading.Thread(target=lambda: answers.append(client.get_test_run_state(RUN)), daemon=True)
+
+    lookup.start()
+    time.sleep(0.2)
+    client.close()
+    lookup.join(3)
+
+    assert answers == [None]
 
 
 def test_a_closed_client_answers_none(make_client):

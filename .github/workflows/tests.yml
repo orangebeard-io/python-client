@@ -5,7 +5,11 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write # Orangebeard pipeline summary comment
+
+# A newer commit replaces the run of an older one, so that an old run cannot overwrite the summary comment.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.run_id }} # a release is never cancelled
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -16,6 +20,8 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # the tests do not need the token
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -43,7 +49,9 @@ jobs:
   # Shows the Orangebeard runs of all Python versions in the job summary and in one comment on the pull request.
   summary:
     needs: test
-    if: always()
+    if: ${{ !cancelled() }}
+    permissions:
+      pull-requests: write # the summary comment
     continue-on-error: true # a problem with the summary never blocks a release
     runs-on: ubuntu-latest
     steps:
