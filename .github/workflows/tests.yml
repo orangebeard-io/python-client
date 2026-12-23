@@ -4,10 +4,15 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+  pull-requests: write # Orangebeard pipeline summary comment
+
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false # every version finishes and reports its run
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
@@ -16,4 +21,43 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[test]"
+      # Every Python version reports its own run. Pull requests from forks get no secrets, so their tests run without
+      # reporting. The push to main is the release.
       - run: python -m pytest
+        env:
+          ORANGEBEARD_ENDPOINT: https://app.orangebeard.io/orangebeard
+          ORANGEBEARD_PROJECT: listeners
+          ORANGEBEARD_TOKEN: ${{ secrets.ORANGEBEARD_TOKEN }}
+          ORANGEBEARD_TESTSET: python-client
+          ORANGEBEARD_DESCRIPTION: ${{ github.event.pull_request.title || github.event.head_commit.message }}
+          ORANGEBEARD_ATTRIBUTES: python:${{ matrix.python-version }};${{ github.event_name == 'pull_request' && format('pipeline:pull-request;pr:{0}', github.event.pull_request.number) || 'pipeline:release' }}
+          ORANGEBEARD_REFERENCE_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ORANGEBEARD_RUN_INFO_FILE: ${{ runner.temp }}/run-info-${{ matrix.python-version }}.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: run-info-${{ matrix.python-version }}
+          path: ${{ runner.temp }}/run-info-${{ matrix.python-version }}.jsonl
+          if-no-files-found: ignore
+
+  # Shows the Orangebeard runs of all Python versions in the job summary and in one comment on the pull request.
+  summary:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: run-info-*
+          path: ${{ runner.temp }}/run-info
+          merge-multiple: true
+      - name: Combine the run info files
+        run: |
+          mkdir -p "$RUNNER_TEMP/run-info"
+          find "$RUNNER_TEMP/run-info" -name '*.jsonl' | sort | xargs -r cat > "$RUNNER_TEMP/orangebeard-run-info.jsonl"
+      - name: Orangebeard summary
+        uses: orangebeard-io/pipeline-summary-action@v1
+        with:
+          token: ${{ secrets.ORANGEBEARD_TOKEN }}
+          run-info-file: ${{ runner.temp }}/orangebeard-run-info.jsonl
+          comment: ${{ github.event_name == 'pull_request' }}

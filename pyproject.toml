@@ -16,7 +16,7 @@ name = "Tom Heintzberger"
 email = "tom@orangebeard.io"
 
 [project.optional-dependencies]
-test = [ "pytest>=8.0",]
+test = [ "pytest>=8.0", "orangebeard-pytest>=0.5.0",]
 
 [project.scripts]
 orangebeard-cli = "orangebeard.Cli:main"
