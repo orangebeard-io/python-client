@@ -12,6 +12,7 @@ class FakeOrangebeardServer:
     def __init__(self, delay: float = 0.0):
         self.delay = delay
         self.finish_response = None  # (status, body, content_type) to answer a finish call with
+        self.state_responses = []  # (status, body, content_type) to answer run state calls with, in order
         self.start_status = None  # an error status to answer a test run start with
         self.requests = []  # dicts: method, path, body, content_type, authorization, time
         self._runner = None
@@ -45,6 +46,9 @@ class FakeOrangebeardServer:
         body = self.requests[-1]['body']
         if path.endswith('/test-run/start') and self.start_status:
             return web.Response(status=self.start_status)
+        if '/test-run/state/' in path and self.state_responses:
+            status, text, content_type = self.state_responses.pop(0)
+            return web.Response(status=status, text=text, content_type=content_type)
         if '/test-run/finish/' in path and self.finish_response is not None:
             status, text, content_type = self.finish_response
             return web.Response(status=status, text=text, content_type=content_type)

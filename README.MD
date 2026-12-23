@@ -37,6 +37,10 @@ When the environment variable `ORANGEBEARD_RUN_INFO_FILE` is set, one JSON line 
 
 A run that could not be started gets `"testRunUUID":null,"status":"NOT_STARTED"` and a `reason`.
 
+## Checking a run before reporting to it
+
+`get_test_run_state(test_run_uuid)` tells whether a run that was started elsewhere is still open: `RUNNING`, `FINISHED`, `PROCESSED` (finished in the last 24 hours and stored) or `UNKNOWN`. It returns `None` when there is no usable answer, for example from an older Orangebeard installation. It waits at most 10 seconds and never raises.
+
 ## Installation
 
 ### Install the pip package

@@ -9,6 +9,7 @@ from types import MappingProxyType
 
 import aiohttp
 
+from urllib.parse import quote
 from uuid import UUID
 
 from aiohttp import ContentTypeError, ClientError, ClientResponseError
@@ -28,6 +29,7 @@ from orangebeard.entity.StartSuite import StartSuite
 from orangebeard.entity.StartTest import StartTest
 from orangebeard.entity.StartTestRun import StartTestRun
 from orangebeard.entity.Suite import Suite
+from orangebeard.entity.TestRunState import TestRunState
 
 _LIVE_CLIENTS = weakref.WeakSet()
 
@@ -70,6 +72,10 @@ class OrangebeardClient:
             log_batch_size (int): Number of logs sent by log_batch() in one request.
             log_batch_interval (float): Maximum time in seconds a log added with log_batch() waits before sending.
         """
+
+    # For the whole run state lookup, including retries: callers wait for the answer before they report.
+    _STATE_TIMEOUT = 10
+    _STATE_RETRY_DELAY = 1
 
     def __init__(
             self,
@@ -204,6 +210,28 @@ class OrangebeardClient:
         start_test_run_event = asyncio.Event()
         self.__call_events[test_run_uuid] = start_test_run_event
         self.__run_blocking(self.__exec_start_announced_test_run(test_run_uuid), start_test_run_event)
+
+    def get_test_run_state(self, test_run_uuid: str | UUID) -> TestRunState | None:
+        """
+        Ask whether a run is still open, for example before reporting to a run that another process started.
+
+        Waits for the answer, at most 10 seconds. Never raises and never disables reporting.
+
+        Args:
+            test_run_uuid (str | UUID): The real UUID of the run, not one returned by this client.
+
+        Returns:
+            TestRunState | None: None when there is no usable answer (older server, no access, unreachable, timeout).
+        """
+        if not self.__connection_with_orangebeard_is_valid or not self.__loop_thread.is_alive():
+            return None
+        lookup = self.__submit(self.__exec_get_test_run_state(test_run_uuid))
+        try:
+            # The deadline inside the lookup is not enough: close() in another thread stops the loop, and with it the lookup.
+            return lookup.result(self._STATE_TIMEOUT)
+        except Exception:
+            lookup.cancel()
+            return None
 
     def finish_test_run(self, test_run_uuid: UUID, finish_test_run: FinishTestRun,
                         direct=False) -> FinishTestRunResult:
@@ -441,6 +469,29 @@ class OrangebeardClient:
 
         if direct is True:
             await self.__client.close()
+
+    async def __exec_get_test_run_state(self, test_run_uuid: str | UUID) -> TestRunState | None:
+        try:
+            return await asyncio.wait_for(self.__request_test_run_state(test_run_uuid), self._STATE_TIMEOUT)
+        except Exception:  # deadline, no access, unreadable body, unknown state, ...: no usable answer
+            return None
+
+    async def __request_test_run_state(self, test_run_uuid: str | UUID) -> TestRunState:
+        """Does not use __make_api_request: that disables reporting when all attempts fail."""
+        await self.__ensure_client()
+        uri = f"listener/v3/{self.__project_name}/test-run/state/{quote(str(test_run_uuid), safe='')}"
+        delay = self._STATE_RETRY_DELAY
+        while True:  # until the deadline of the caller
+            try:
+                async with self.__client.get(uri) as response:
+                    return TestRunState(json.loads(await response.text())['state'])
+            except ClientResponseError as error:
+                if error.status < 500 and error.status not in (408, 429):
+                    raise
+            except ClientError:
+                pass  # connection problem: worth a retry
+            await asyncio.sleep(delay)
+            delay *= 2
 
     async def __exec_start_announced_test_run(self, test_run_uuid: UUID) -> None:
         await self.__make_api_request(
